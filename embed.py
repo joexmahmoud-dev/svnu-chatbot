@@ -2,14 +2,27 @@
 embed.py - query embedder (low memory).
 Model : int8-quantized ONNX of intfloat/multilingual-e5-small (Xenova/multilingual-e5-small, 118 MB).
 It runs with onnxruntime + sentencepiece directly (graph optimisations off) so the process stays well under 512 MB.
-download() fetches the model into FASTEMBED_CACHE_PATH (run at build time); get_model() loads it.
+download() fetches the model into FASTEMBED_CACHE_PATH (kept name; any writable folder works) (run at build time); get_model() loads it.
 """
 import glob, os
 import numpy as np
 
 MODEL = "Xenova/multilingual-e5-small"
 DIM = 384
+def _writable(p):
+    try:
+        os.makedirs(p, exist_ok=True)
+        t = os.path.join(p, ".w")
+        open(t, "w").close()
+        os.remove(t)
+        return True
+    except OSError:
+        return False
+
+
 CACHE = os.environ.get("FASTEMBED_CACHE_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "model_cache")
+if not _writable(CACHE):   # read-only repo mount: fall back to /tmp
+    CACHE = os.path.join(os.environ.get("TMPDIR", "/tmp"), "model_cache")
 os.environ["FASTEMBED_CACHE_PATH"] = CACHE
 
 
@@ -19,16 +32,10 @@ def _dir():
 
 
 def download():
-    from fastembed import TextEmbedding
-    from fastembed.common.model_description import PoolingType, ModelSource
-    try:
-        TextEmbedding.add_custom_model(model=MODEL, pooling=PoolingType.MEAN, normalization=True,
-                                       sources=ModelSource(hf=MODEL), dim=DIM, model_file="onnx/model_quantized.onnx")
-    except ValueError:
-        pass
-    TextEmbedding(MODEL, cache_dir=CACHE)
+    """Fetch only the two files we need (no model is loaded here, so no RAM spike)."""
     from huggingface_hub import hf_hub_download
-    hf_hub_download("intfloat/multilingual-e5-small", "sentencepiece.bpe.model", cache_dir=CACHE)  # small tokenizer (5 MB)
+    hf_hub_download(MODEL, "onnx/model_quantized.onnx", cache_dir=CACHE)
+    hf_hub_download("intfloat/multilingual-e5-small", "sentencepiece.bpe.model", cache_dir=CACHE)  # 5 MB tokenizer
 
 
 def _spm():
