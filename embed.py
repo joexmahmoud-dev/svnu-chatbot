@@ -1,82 +1,67 @@
 """
-embed.py - query embedder (low memory).
-Model : int8-quantized ONNX of intfloat/multilingual-e5-small (Xenova/multilingual-e5-small, 118 MB).
-It runs with onnxruntime + sentencepiece directly (graph optimisations off) so the process stays well under 512 MB.
-download() fetches the model into FASTEMBED_CACHE_PATH (kept name; any writable folder works) (run at build time); get_model() loads it.
+Step 3: Embedding
+Input : data/chunks.jsonl
+Output: data/embeddings.npy (float32, one row per chunk), data/embedding_ids.json
+Model : intfloat/multilingual-e5-small (Arabic + English, local, free, no API key) via fastembed
+Safe to stop (Ctrl+C) and run again: it continues from where it stopped.
+Run   : python embed.py
 """
-import glob, os
+import json, os, time, hashlib, shutil
 import numpy as np
+from fastembed import TextEmbedding
+from fastembed.common.model_description import PoolingType, ModelSource
 
-MODEL = "Xenova/multilingual-e5-small"
+MODEL = "intfloat/multilingual-e5-small"
 DIM = 384
-def _writable(p):
-    try:
-        os.makedirs(p, exist_ok=True)
-        t = os.path.join(p, ".w")
-        open(t, "w").close()
-        os.remove(t)
-        return True
-    except OSError:
-        return False
-
-
-CACHE = os.environ.get("FASTEMBED_CACHE_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "model_cache")
-if not _writable(CACHE):   # read-only repo mount: fall back to /tmp
-    CACHE = os.path.join(os.environ.get("TMPDIR", "/tmp"), "model_cache")
-os.environ["FASTEMBED_CACHE_PATH"] = CACHE
-
-
-def _dir():
-    d = glob.glob(os.path.join(CACHE, "models--Xenova--multilingual-e5-small", "snapshots", "*", ""))
-    return d[0] if d and os.path.exists(d[0] + "onnx/model_quantized.onnx") and _spm() else None
-
-
-def download():
-    """Fetch only the two files we need (no model is loaded here, so no RAM spike)."""
-    from huggingface_hub import hf_hub_download
-    hf_hub_download(MODEL, "onnx/model_quantized.onnx", cache_dir=CACHE)
-    hf_hub_download("intfloat/multilingual-e5-small", "sentencepiece.bpe.model", cache_dir=CACHE)  # 5 MB tokenizer
-
-
-def _spm():
-    g = glob.glob(os.path.join(CACHE, "models--intfloat--multilingual-e5-small", "snapshots", "*", "sentencepiece.bpe.model"))
-    return g[0] if g else None
-
-
-class Embedder:
-    def __init__(self, d):
-        import onnxruntime as ort
-        import sentencepiece
-        so = ort.SessionOptions()
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-        so.enable_cpu_mem_arena = False
-        so.intra_op_num_threads = 1
-        self.sess = ort.InferenceSession(d + "onnx/model_quantized.onnx", so, providers=["CPUExecutionProvider"])
-        # the sentencepiece tokenizer uses far less RAM than the HF "tokenizers" one (about 60 MB vs 290 MB)
-        self.sp = sentencepiece.SentencePieceProcessor(model_file=_spm())
-        self.names = {i.name for i in self.sess.get_inputs()}
-
-    def embed(self, texts, batch_size=8):
-        texts = list(texts)
-        for i in range(0, len(texts), batch_size):
-            seqs = [[0] + [t + 1 for t in self.sp.encode(x)][:510] + [2] for x in texts[i:i + batch_size]]
-            n = max(len(q) for q in seqs)
-            ids = np.array([q + [1] * (n - len(q)) for q in seqs], dtype=np.int64)   # XLM-R: <s>=0 <pad>=1 </s>=2
-            mask = np.array([[1] * len(q) + [0] * (n - len(q)) for q in seqs], dtype=np.int64)
-            feed = {"input_ids": ids, "attention_mask": mask}
-            if "token_type_ids" in self.names:
-                feed["token_type_ids"] = np.zeros_like(ids)
-            h = self.sess.run(None, feed)[0]
-            m = mask[:, :, None].astype("float32")
-            v = (h * m).sum(1) / np.maximum(m.sum(1), 1e-9)
-            v /= np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-12)
-            for row in v.astype("float32"):
-                yield row
+DATA = "data"
+CHUNKS = os.path.join(DATA, "chunks.jsonl")
+OUT_NPY = os.path.join(DATA, "embeddings.npy")
+OUT_IDS = os.path.join(DATA, "embedding_ids.json")
+PART = os.path.join(DATA, "embed_parts")
+PART_SIZE = 500
+BATCH = 8
 
 
 def get_model():
-    d = _dir()
-    if d is None:
-        download()
-        d = _dir()
-    return Embedder(d)
+    try:
+        TextEmbedding.add_custom_model(model=MODEL, pooling=PoolingType.MEAN, normalization=True,
+                                       sources=ModelSource(hf=MODEL), dim=DIM, model_file="onnx/model.onnx")
+    except ValueError:
+        pass  # already registered
+    return TextEmbedding(MODEL)
+
+
+def main():
+    rows = [json.loads(l) for l in open(CHUNKS, encoding="utf-8")]
+    ids = [r["chunk_id"] for r in rows]
+    print(f"{len(rows)} chunks")
+    # if chunks changed since the last run, old saved parts are stale -> start clean
+    h = hashlib.md5(open(CHUNKS, "rb").read()).hexdigest()
+    hf = os.path.join(DATA, "chunks.hash")
+    if not os.path.exists(hf) or open(hf).read() != h:
+        shutil.rmtree(PART, ignore_errors=True)
+        open(hf, "w").write(h)
+    os.makedirs(PART, exist_ok=True)
+    model = get_model()
+    t0 = time.time()
+    nparts = (len(rows) + PART_SIZE - 1) // PART_SIZE
+    for p in range(nparts):
+        f = os.path.join(PART, f"part_{p:03d}.npy")
+        if os.path.exists(f):
+            continue
+        chunk = rows[p * PART_SIZE:(p + 1) * PART_SIZE]
+        # e5 models need the "passage: " prefix for documents
+        vecs = np.array(list(model.embed(["passage: " + r["text"] for r in chunk], batch_size=BATCH)), dtype="float32")
+        np.save(f + ".tmp.npy", vecs)
+        os.replace(f + ".tmp.npy", f)
+        done = min((p + 1) * PART_SIZE, len(rows))
+        print(f"{done}/{len(rows)}  ({(time.time() - t0) / 60:.1f} min)", flush=True)
+    emb = np.vstack([np.load(os.path.join(PART, f"part_{p:03d}.npy")) for p in range(nparts)])
+    assert emb.shape == (len(rows), DIM), emb.shape
+    np.save(OUT_NPY, emb)
+    json.dump(ids, open(OUT_IDS, "w"))
+    print("done:", emb.shape, "->", OUT_NPY)
+
+
+if __name__ == "__main__":
+    main()
