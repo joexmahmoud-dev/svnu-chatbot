@@ -1,16 +1,18 @@
 """Vercel serverless entry for the courses endpoint: course material only, no model.
 
 Same request and response shape as the Render version:
-  POST /ask  {"question": "...", "history": [], "university": "ahli"|"gov"|""}
+  POST /ask  {"question": "...", "history": [{"role":"user","content":"..."}], "university": "ahli"|"gov"|""}
   reply      {"university", "university_name", "context", "clarify"}
-fastembed is stubbed before svnu_api imports it, so no model is ever downloaded,
-and semantic search is switched off (there is no embedding model in this build).
 
-On top of svnu_api's own parser there is a tolerant resolver: it reads Arabic
-ordinals for the level (اولى/تانية/تالتة/رابعة, المستوى/سنة/الفرقة, with or
-without "ال"), faculty names with or without "كلية" and with partial matches
-(علوم، حاسبات، هندسة، تجارة، آداب، صيدلة، طب، تربية...), and only asks a
-question back when the faculty or the level really cannot be resolved.
+fastembed is stubbed before svnu_api imports it, so no model is ever downloaded and
+semantic search is switched off (there is no embedding model in this build).
+
+On top of svnu_api's own parser there is a tolerant resolver: Arabic ordinals for
+the level (اولى/تانية/تالتة/رابعة, with or without "ال", after سنة/فرقة/مستوى or
+alone), faculty names with or without "كلية" and as partial matches, and history
+merging so a short follow-up ("أهلي", "قسم علوم الحاسب", "والترم التاني؟") borrows
+what the earlier turns already said. The reply asks for one missing piece at a
+time, and only when the question cannot be resolved from the question plus history.
 """
 import json
 import os
@@ -64,9 +66,6 @@ import svnu_api as A  # noqa: E402
 # No model here: never fall back to semantic search.
 A.retrieve = lambda *a, **k: ""
 
-ASK_CLARIFY = "حدد الكلية والمستوى والفصل، مثال: مواد سنة تانية كلية الحاسبات."
-LEVEL_CLARIFY = "تحب مواد أنهي مستوى؟ (الأول / الثاني / الثالث / الرابع)"
-
 N = A.S.norm
 
 AHLI_FACS = set(A.FAC.values())
@@ -74,6 +73,34 @@ GOV_FACS = {r["faculty"] for r in A.QROWS}
 AHLI_CODE = {}
 for _code, _name in A.FAC.items():
     AHLI_CODE.setdefault(_name, _code)
+
+SIDE_AR = {"ahli": "الأهلي", "gov": "الحكومي (قنا)"}
+LEVELS_AR = "أولى / تانية / تالتة / رابعة"
+
+FAC_AR = {
+    "Faculty of Science": "علوم",
+    "Faculty of Computers and Information": "حاسبات",
+    "Faculty of Computers and Information (Computers and AI)": "حاسبات",
+    "Faculty of Engineering": "هندسة",
+    "Faculty of Commerce": "تجارة",
+    "Faculty of Arts": "آداب",
+    "Faculty of Education": "تربية",
+    "Faculty of Specific Education": "تربية نوعية",
+    "Faculty of Law": "حقوق",
+    "Faculty of Archaeology": "آثار",
+    "Faculty of Mass Communication": "إعلام",
+    "Faculty of Agriculture": "زراعة",
+    "Faculty of Veterinary Medicine": "بيطري",
+    "Faculty of Pharmacy": "صيدلة",
+    "Faculty of Dentistry": "أسنان",
+    "Faculty of Physical Therapy": "علاج طبيعي",
+    "Faculty of Nursing": "تمريض",
+    "Faculty of Medicine": "طب",
+    "Faculty of Alsun": "ألسن",
+    "Faculty of Management and Financial Sciences (Business)": "علوم إدارية",
+    "Health Technical Institute": "معهد فني صحي",
+    "Institute of Nursing": "معهد تمريض",
+}
 
 # Faculty keywords, most specific first. A faculty is only used on a side whose
 # data actually has it, so "تجارة" lands on Business at the private university
@@ -106,9 +133,7 @@ FAC_KEYS = [
     ("Health Technical Institute", ["فني صحي", "health technical"]),
 ]
 
-# Arabic ordinals for the study level, as they appear after normalisation
-# (أ -> ا, ة -> ه, ى -> ي). Order inside a year does not matter; the earliest
-# match in the question wins.
+# Arabic ordinals as they appear after normalisation (أ -> ا, ة -> ه, ى -> ي).
 YEAR_WORDS = [
     (1, ["الاولي", "الاول", "اولي", "اول", "first", "1st"]),
     (2, ["التانيه", "الثانيه", "تانيه", "ثانيه", "تاني", "ثاني", "second", "2nd"]),
@@ -117,9 +142,16 @@ YEAR_WORDS = [
     (5, ["الخامسه", "خامسه", "خامس", "fifth", "5th"]),
     (6, ["السادسه", "سادسه", "سادس", "sixth", "6th"]),
 ]
-YEAR_DIGITS = [(n, [r"(?:سنه|سنه دراسيه|فرقه|مستوي|level|year)\s*" + str(n) + r"(?!\d)"]) for n in range(1, 7)]
-SEM_RX = re.compile(
-    r"(?:ترم|فصل|semester|سمستر)\s*(?:الدراسي\s*)?(?:ال)?(اولي|اول|تاني|ثاني|1|first|second|2)")
+YEAR_DIGITS = [(n, [r"(?:سنه|فرقه|مستوي|level|year)\s*" + str(n) + r"(?!\d)"]) for n in range(1, 7)]
+SEM_RX = re.compile(r"(?:ترم|فصل|semester|سمستر)\s*(?:الدراسي\s*)?(?:ال)?(اولي|اول|تاني|ثاني|1|first|second|2)")
+
+# short names for the departments people actually type
+DEPT_ALIASES = {
+    "Computer Science": ["علوم الحاسب", "علوم حاسب", "computer science", "cs"],
+    "Artificial Intelligence": ["ذكاء اصطناعي", "artificial intelligence", "ai"],
+    "Information Technology": ["تكنولوجيا المعلومات", "information technology", "it"],
+    "Information Systems": ["نظم المعلومات", "information systems", "is"],
+}
 
 
 def pick_level(q):
@@ -141,8 +173,7 @@ def pick_level(q):
     sem = None
     m = SEM_RX.search(t)
     if m:
-        g = m.group(1)
-        sem = 1 if g in ("اولي", "اول", "1", "first") else 2
+        sem = 1 if m.group(1) in ("اولي", "اول", "1", "first") else 2
     return year, sem
 
 
@@ -161,57 +192,112 @@ def pick_faculty(q, university=""):
     return None, None
 
 
-def other_side_faculty(q, side):
-    other = "gov" if side == "ahli" else "ahli"
-    return pick_faculty(q, other)[0]
+def programs_of(fac, side):
+    rows = A.ROWS if side == "ahli" else A.QROWS
+    return sorted({r.get("program") for r in rows
+                   if r["faculty"] == fac and r.get("program") and r.get("program") not in A.COMMON})
 
 
-def gov_context_all_departments(fac, year, sem, q):
-    """A faculty with several departments and no department named in the
-    question: give the level's rows for every department, each row tagged."""
-    rs = [r for r in A.QROWS if r["faculty"] == fac]
-    if not rs:
-        return ""
-    plans = sorted({r.get("plan") for r in rs if r.get("plan")})
-    if plans:
-        want = A.plan_from_question(q, plans)
-        selected = None
-        if want in plans:
-            selected = [want]
-        elif set(plans) <= set(A.PLANS) and A.DEFAULT_PLAN in plans:
-            selected = [A.DEFAULT_PLAN]
-        if selected:
-            rs = [r for r in rs if r.get("plan") in selected]
-    if year:
-        rs = [r for r in rs if r.get("year") == year]
-    if sem:
-        rs = [r for r in rs if r.get("semester") == sem]
-    if not rs:
-        return ""
-    label = fac.replace("Faculty of ", "") + " (Qena public)"
-    note = ("NOTE: the question did not name a department, so the list below covers every department of this "
-            "faculty for that level, and each row is tagged with its program. Say the department if you want one.\n")
-    return note + A.fmt_rows(rs, label)
+def named_program(q, progs):
+    t = N(q or "")
+    for p in progs:
+        for a in [p] + DEPT_ALIASES.get(p, []):
+            if N(a) in t:
+                return p
+    return None
+
+
+def departments_differ(fac, side, year):
+    """True when the faculty's departments have different material at this level,
+    i.e. the department really has to be asked for."""
+    rows = A.ROWS if side == "ahli" else A.QROWS
+    d = {}
+    for r in rows:
+        if r["faculty"] != fac:
+            continue
+        if year and r.get("year") != year:
+            continue
+        p = r.get("program")
+        if not p or p in A.COMMON:
+            continue
+        d.setdefault(p, set()).add((r.get("course_code"), r.get("course_title")))
+    if len(d) <= 1:
+        return False
+    return len({frozenset(v) for v in d.values()}) > 1
+
+
+def merge_history(question, history):
+    """A short follow-up borrows whatever the earlier turns already said."""
+    prev = [h.get("content") for h in (history or [])
+            if isinstance(h, dict) and h.get("role") == "user" and isinstance(h.get("content"), str)]
+    prev = [p for p in prev if p.strip()][-6:]
+    q = question
+    for p in prev:
+        have_fac = bool(pick_faculty(q, "")[0]) or bool(A.find_programs(q)) or bool(A.qena_fac(q))
+        have_year = pick_level(q)[0] is not None
+        add_fac = (not have_fac) and bool(pick_faculty(p, "")[0] or A.find_programs(p) or A.qena_fac(p))
+        add_year = (not have_year) and pick_level(p)[0] is not None
+        if add_fac or add_year:
+            q = p + " " + q
+    return q
 
 
 def tolerant_answer(question, university):
     year, sem = pick_level(question)
     fac, side = pick_faculty(question, university)
-    if not fac:
+    if not fac or year is None:
         return None
-    if year is None:
-        return {"university": side, "university_name": A.NAMES.get(side, "unknown"), "context": "",
-                "clarify": LEVEL_CLARIFY}
+    progs = programs_of(fac, side)
+    if len(progs) > 1 and departments_differ(fac, side, year) and not named_program(question, progs):
+        return None  # the department really changes the answer: ask for it
     if side == "ahli":
         code = AHLI_CODE.get(fac)
         ctx = A.rows_context([code], year, sem, question) if code else ""
     else:
         ctx, _ask = A.qena_context(fac, year, sem, question)
-        if not ctx:
-            ctx = gov_context_all_departments(fac, year, sem, question)
     if not ctx:
         return None
     return {"university": side, "university_name": A.NAMES.get(side, "unknown"), "context": ctx, "clarify": None}
+
+
+def _short_list(items, n):
+    items = list(items)
+    if len(items) <= n:
+        return "، ".join(items)
+    return "، ".join(items[:n]) + " وغيرها"
+
+
+def fac_list(side):
+    names = AHLI_FACS if side == "ahli" else GOV_FACS
+    return _short_list(sorted({FAC_AR.get(n, n.replace("Faculty of ", "")) for n in names}), 10)
+
+
+def clarify_payload(question, university):
+    """One short question, asking only for what is still missing."""
+    side = university or A.parse(question)["ex"]
+    year, _sem = pick_level(question)
+    fac, fside = pick_faculty(question, side or "")
+    if fac:
+        side = fside
+    asks = []
+    if not side:
+        asks.append("حكومي ولا أهلي")
+    if not fac:
+        asks.append("كلية إيه في " + SIDE_AR[side] + ": " + fac_list(side) if side else "كلية إيه")
+    elif year is not None:
+        progs = programs_of(fac, side)
+        if len(progs) > 1 and departments_differ(fac, side, year) and not named_program(question, progs):
+            asks.append("قسم إيه في " + FAC_AR.get(fac, fac) + ": " + _short_list(progs, 6))
+    if year is None:
+        asks.append("سنة كام (" + LEVELS_AR + ")")
+    if not asks:
+        text = "مفيش مواد مسجلة لـ" + FAC_AR.get(fac, fac) + " في المستوى " + str(year) + "."
+    elif len(asks) == 1:
+        text = asks[0] + "؟"
+    else:
+        text = "محتاج أعرف: " + "، و".join(asks) + "؟"
+    return {"university": side or None, "university_name": A.NAMES.get(side, "unknown"), "context": "",
+            "clarify": text}
 
 
 def answer_payload(body):
@@ -227,32 +313,26 @@ def answer_payload(body):
     if not isinstance(data, dict):
         data = {}
     question = str(data.get("question") or "")
-    history = data.get("history") or []
+    history = data.get("history")
+    if not isinstance(history, list):
+        history = []
     university = str(data.get("university") or "").strip().lower()
     if university not in ("", "ahli", "gov"):
         university = ""
-    if not question.strip():
-        return {"university": "", "university_name": "", "context": "", "clarify": ASK_CLARIFY}
 
-    r = A.answer(question, history, university)
+    merged = merge_history(question, history)
+    if not merged.strip():
+        return clarify_payload(merged, university)
+
+    r = A.answer(merged, history, university)
     if r.get("context"):
         return r
 
-    tol = tolerant_answer(question, university)
+    tol = tolerant_answer(merged, university)
     if tol:
         return tol
 
-    # The faculty is real but lives on the other side only.
-    if university in ("ahli", "gov"):
-        fac = other_side_faculty(question, university)
-        if fac:
-            where = "الجامعة الأهلية" if university == "ahli" else "جامعة قنا الحكومية"
-            avail = sorted({f.replace("Faculty of ", "") for f in (AHLI_FACS if university == "ahli" else GOV_FACS)})
-            return {"university": university, "university_name": A.NAMES.get(university, "unknown"), "context": "",
-                    "clarify": fac.replace("Faculty of ", "") + " مش موجودة في " + where + ". المتاح: " + "، ".join(avail) + "."}
-    if not r.get("clarify"):
-        r["clarify"] = ASK_CLARIFY
-    return r
+    return clarify_payload(merged, university)
 
 
 class handler(BaseHTTPRequestHandler):
