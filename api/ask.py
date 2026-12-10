@@ -106,6 +106,8 @@ FAC_AR = {
 # data actually has it, so "تجارة" lands on Business at the private university
 # and on Commerce at Qena.
 FAC_KEYS = [
+    ("Institute of Nursing", ["معهد تمريض", "معهد التمريض", "institute of nursing"]),
+    ("Health Technical Institute", ["فني صحي", "معهد فني", "health technical"]),
     ("Faculty of Computers and Information (Computers and AI)",
      ["حاسبات", "حاسب", "computer", "computers", "ذكاء اصطناعي", "تكنولوجيا المعلومات", "نظم المعلومات", "fci"]),
     ("Faculty of Computers and Information",
@@ -114,7 +116,6 @@ FAC_KEYS = [
     ("Faculty of Physical Therapy", ["علاج طبيعي", "physical therapy", "physiotherapy"]),
     ("Faculty of Pharmacy", ["صيدله", "pharmacy", "pharm"]),
     ("Faculty of Nursing", ["تمريض", "nursing"]),
-    ("Institute of Nursing", ["معهد تمريض"]),
     ("Faculty of Medicine", ["طب بشري", "medicine", "mbbch", "طب"]),
     ("Faculty of Engineering", ["هندسه", "engineering", "eng"]),
     ("Faculty of Alsun", ["الالسن", "السن", "alsun", "فرنسي", "french"]),
@@ -130,7 +131,6 @@ FAC_KEYS = [
     ("Faculty of Agriculture", ["زراعه", "agricultur"]),
     ("Faculty of Veterinary Medicine", ["بيطري", "veterinary"]),
     ("Faculty of Science", ["علوم", "science"]),
-    ("Health Technical Institute", ["فني صحي", "health technical"]),
 ]
 
 # Arabic ordinals as they appear after normalisation (أ -> ا, ة -> ه, ى -> ي).
@@ -242,6 +242,74 @@ def merge_history(question, history):
     return q
 
 
+def _rows_in(ctx):
+    return [l for l in (ctx or "").split("\n") if " | " in l and not l.startswith("EXACT")]
+
+
+_LABELS = {}
+
+
+def _fac_rows(label):
+    """The faculty (and side) a row label belongs to, plus every row of it."""
+    if not _LABELS:
+        for rows, side in ((A.ROWS, "ahli"), (A.QROWS, "gov")):
+            for r in rows:
+                lab = r["faculty"].replace("Faculty of ", "") + (" (Qena public)" if side == "gov" else "")
+                _LABELS.setdefault(lab, (r["faculty"], side))
+    got = _LABELS.get(label) or _LABELS.get(label + " (Qena public)")
+    if not got:
+        return None, []
+    fac, side = got
+    rows = A.ROWS if side == "ahli" else A.QROWS
+    return fac, [r for r in rows if r["faculty"] == fac]
+
+
+def data_note(ctx):
+    """A short Arabic header that explains blank fields instead of leaving them bare."""
+    rows = _rows_in(ctx)
+    if not rows:
+        return ""
+    n = len(rows)
+    no_code = no_hours = no_sem = 0
+    for line in rows:
+        parts = [x.strip() for x in line.split(" | ")]
+        code = parts[2] if len(parts) > 2 else ""
+        if not code:
+            no_code += 1
+        if "hours: not listed" in line:
+            no_hours += 1
+        if "الفصل غير محدد" in line:
+            no_sem += 1
+    label = rows[0].split(" | ")[0].split(" / department:")[0].strip()
+    _fac, fac_rows = _fac_rows(label)
+    bylaw_no_code = bool(fac_rows) and all(not (r.get("course_code") or "").strip() for r in fac_rows)
+    bylaw_no_hours = bool(fac_rows) and all(r.get("credit_hours") in (None, "") for r in fac_rows)
+    weekly = any(r.get("lecture_hours") or r.get("practical_hours") for r in fac_rows)
+
+    facts, gaps = [], []
+    if bylaw_no_code:
+        facts.append("اللائحة مش بتطبع كود للمقررات في الكلية دي، فالكود فاضي في كل صفوفها")
+    elif no_code:
+        gaps.append("%d من %d مقرر من غير كود" % (no_code, n))
+    if bylaw_no_hours:
+        facts.append("اللائحة مش بتطبع ساعات معتمدة للكلية دي" + (
+            "، والمطبوع هو ساعات المحاضرة والتطبيق الأسبوعية" if weekly else ""))
+    elif no_hours:
+        gaps.append("%d من %d مقرر من غير ساعات معتمدة" % (no_hours, n))
+    if no_sem:
+        gaps.append("%d من %d مقرر اللائحة مش مطبوعة عليه ترم" % (no_sem, n))
+
+    if not facts and not gaps:
+        return ""
+    out = ""
+    if facts:
+        out += "ملاحظة عن الداتا: " + "، و".join(facts) + ".\n"
+    if gaps:
+        out += ("ملاحظة عن الداتا: " + "، و".join(gaps)
+                + ". القايمة دي ناقصة، فمتعرِضهاش كأنها الخطة الكاملة.\n")
+    return out
+
+
 def has_rows(ctx):
     """A context is only material if it actually carries course rows."""
     if not ctx:
@@ -252,6 +320,18 @@ def has_rows(ctx):
         if " | " in line and not line.startswith("EXACT COURSE LIST"):
             return True
     return False
+
+
+def faculty_level_context(fac, side, year, sem):
+    """Every row of one faculty at one level, whatever the department."""
+    rows = A.ROWS if side == "ahli" else A.QROWS
+    rs = [r for r in rows if r["faculty"] == fac and r.get("year") == year]
+    if sem:
+        rs = [r for r in rs if r.get("semester") == sem]
+    if not rs:
+        return ""
+    label = fac.replace("Faculty of ", "") + (" (Qena public)" if side == "gov" else "")
+    return A.fmt_rows(rs, label)
 
 
 def tolerant_answer(question, university):
@@ -268,7 +348,13 @@ def tolerant_answer(question, university):
     else:
         ctx, _ask = A.qena_context(fac, year, sem, question)
     if not has_rows(ctx):
-        return None
+        progs = programs_of(fac, side)
+        named = named_program(question, progs)
+        fallback = faculty_level_context(fac, side, year, sem) if named else ""
+        if not has_rows(fallback):
+            return None
+        ctx = ("ملاحظة: قسم " + named + " مش مفصول لوحده في المستوى ده في الداتا، "
+               "فالقايمة اللي تحت لكل أقسام الكلية في المستوى ده.\n") + fallback
     return {"university": side, "university_name": A.NAMES.get(side, "unknown"), "context": ctx, "clarify": None}
 
 
@@ -338,10 +424,12 @@ def answer_payload(body):
 
     r = A.answer(merged, history, university)
     if has_rows(r.get("context")):
+        r["context"] = data_note(r["context"]) + r["context"]
         return r
 
     tol = tolerant_answer(merged, university)
     if tol:
+        tol["context"] = data_note(tol["context"]) + tol["context"]
         return tol
 
     return clarify_payload(merged, university)
