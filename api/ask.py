@@ -435,6 +435,33 @@ def answer_payload(body):
     return clarify_payload(merged, university)
 
 
+HELP = {
+    "status": "ok",
+    "what": ("Course material endpoint for South Valley University, Qena. "
+             "POST a question and get the exact course rows. The caller writes the answer; "
+             "this endpoint does not answer, it returns material. No login, no API key."),
+    "use": {
+        "method": "POST",
+        "path": "/ask",
+        "body": {
+            "question": "مواد سنة أولى كلية الطب",
+            "university": "gov أو ahli (اختياري)",
+            "history": "اختياري: أسئلة قبل كده [{\"role\": \"user\", \"content\": \"مواد سنة تانية\"}]",
+        },
+        "returns": {
+            "university": "gov أو ahli",
+            "university_name": "اسم الجامعة",
+            "context": "سطور المقررات، أو \"\" لو مفيش",
+            "clarify": "سؤال قصير بالعربي لو ناقص حاجة (كلية/سنة/قسم)، وإلا null",
+        },
+    },
+    "example": ("curl -s https://svnu-courses-api.vercel.app/ask "
+                "-H 'Content-Type: application/json' "
+                "-d '{\"question\": \"مواد سنة أولى كلية الطب\", \"university\": \"gov\"}'"),
+    "health": "GET /health -> {\"status\": \"ok\"}",
+}
+
+
 class handler(BaseHTTPRequestHandler):
     def _send(self, code, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -451,7 +478,11 @@ class handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True})
 
     def do_GET(self):
-        self._send(200, {"status": "ok", "endpoint": "POST /ask", "mode": "course material"})
+        path = (self.path or "/").split("?")[0].rstrip("/")
+        if path.endswith("/health"):
+            self._send(200, {"status": "ok", "endpoint": "POST /ask", "mode": "course material"})
+            return
+        self._send(200, HELP)
 
     def do_POST(self):
         try:
