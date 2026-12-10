@@ -242,6 +242,18 @@ def merge_history(question, history):
     return q
 
 
+def has_rows(ctx):
+    """A context is only material if it actually carries course rows."""
+    if not ctx:
+        return False
+    for line in ctx.split("\n"):
+        if line.startswith("COURSE CODES MENTIONED"):
+            return True
+        if " | " in line and not line.startswith("EXACT COURSE LIST"):
+            return True
+    return False
+
+
 def tolerant_answer(question, university):
     year, sem = pick_level(question)
     fac, side = pick_faculty(question, university)
@@ -255,7 +267,7 @@ def tolerant_answer(question, university):
         ctx = A.rows_context([code], year, sem, question) if code else ""
     else:
         ctx, _ask = A.qena_context(fac, year, sem, question)
-    if not ctx:
+    if not has_rows(ctx):
         return None
     return {"university": side, "university_name": A.NAMES.get(side, "unknown"), "context": ctx, "clarify": None}
 
@@ -325,7 +337,7 @@ def answer_payload(body):
         return clarify_payload(merged, university)
 
     r = A.answer(merged, history, university)
-    if r.get("context"):
+    if has_rows(r.get("context")):
         return r
 
     tol = tolerant_answer(merged, university)
